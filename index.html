@@ -11,6 +11,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Essenzyo">
 <meta name="description" content="Le carburant le moins cher autour de vous, avec les prix officiels mis à jour toutes les 10 minutes.">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Barlow:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
@@ -56,6 +57,8 @@ main{padding:22px max(5vw,16px) 40px}
 .seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
 ol{list-style:none;margin:0;padding:0;display:grid;gap:10px}
 li.st{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.brand{font:700 21px/1.15 "Barlow Condensed",sans-serif}
+.brand+.addr{font-weight:500;font-size:15px}
 .addr{font-weight:600}
 .meta{color:var(--mute);font-size:14px}
 .meta .old{color:var(--bad);font-weight:600}
@@ -65,6 +68,15 @@ li.st{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 14px;backgro
 .links{grid-column:1/-1;display:flex;gap:16px;flex-wrap:wrap;font-size:15px}
 .links a{color:var(--good);font-weight:600;min-height:32px;display:inline-flex;align-items:center}
 .empty{background:var(--card);border:1px dashed var(--line);border-radius:14px;padding:22px;color:var(--mute)}
+#mapwrap{margin-bottom:20px}
+#map{height:min(55vh,420px);border-radius:14px;border:1px solid var(--line);background:var(--card);z-index:0}
+.pin{display:inline-block;transform:translate(-50%,calc(-100% - 7px));background:#fff;color:#10201a;font:700 14px/1 "Barlow Condensed",sans-serif;padding:5px 7px;border-radius:8px;border:2px solid #0f3d2e;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,.3);position:relative}
+.pin::after{content:"";position:absolute;left:50%;bottom:-7px;margin-left:-6px;border:6px solid transparent;border-top-color:#0f3d2e;border-bottom:0}
+.pin.b{background:#ffd400;border-color:#0a7f4f;font-size:16px;z-index:2}
+.leaflet-div-icon.pinbox{background:none;border:0}
+.leaflet-popup-content{font:15px/1.4 Barlow,sans-serif;margin:12px 14px}
+.leaflet-popup-content b{font-size:16px}
+.leaflet-popup-content a{color:#0a7f4f;font-weight:600}
 footer{color:var(--mute);font-size:13px;text-align:center;padding:0 16px 30px}
 footer a{color:inherit}
 @media(max-width:600px){.hero{grid-template-columns:1fr;text-align:center}h1{font-size:32px}}
@@ -90,6 +102,7 @@ footer a{color:inherit}
 <main><div class="wrap">
   <p class="status" id="status" aria-live="polite">Choisissez votre carburant, puis cherchez une ville ou utilisez votre position.</p>
   <div id="hero"></div>
+  <div id="mapwrap" hidden><div id="map" role="region" aria-label="Carte des stations"></div></div>
   <div class="toolbar" id="toolbar" hidden>
     <h3 id="count"></h3>
     <div class="seg" role="group" aria-label="Trier par">
@@ -100,8 +113,9 @@ footer a{color:inherit}
   <ol id="list"></ol>
 </div></main>
 
-<footer>Données : <a href="https://www.prix-carburants.gouv.fr/" target="_blank" rel="noopener">prix-carburants.gouv.fr</a> (Licence Ouverte). Les prix sont déclarés par les stations ; vérifiez sur place.</footer>
+<footer><p><a href="prix-carburant/">Prix des carburants par ville et par département</a></p>Données : <a href="https://www.prix-carburants.gouv.fr/" target="_blank" rel="noopener">prix-carburants.gouv.fr</a> (Licence Ouverte). Les prix sont déclarés par les stations ; vérifiez sur place.</footer>
 
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 {
 const API = 'https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/prix-des-carburants-en-france-flux-instantane-v2/records';
@@ -179,6 +193,39 @@ async function query(where){
   }).filter(s => s.prix > 0);
 }
 
+// Noms des stations (Total, Leclerc…) : récupérés sur OpenStreetMap, gardés 30 jours sur l'appareil
+const NAMES_KEY = 'ez-names', MONTH = 30 * 864e5;
+let names = {};
+try { names = JSON.parse(localStorage.getItem(NAMES_KEY) || '{}') || {} } catch (e) { names = {} }
+const nameOf = s => (names[s.id] && names[s.id].n) || '';
+
+async function fetchNames(list){
+  const todo = list.filter(s => !isNaN(s.lat) && !(names[s.id] && Date.now() - names[s.id].t < MONTH));
+  if (!todo.length) return false;
+  let S = 90, W = 180, N = -90, E = -180;
+  todo.forEach(s => { S = Math.min(S, s.lat); N = Math.max(N, s.lat); W = Math.min(W, s.lon); E = Math.max(E, s.lon) });
+  const p = 0.003;
+  const q = `[out:json][timeout:20];nwr["amenity"="fuel"](${S - p},${W - p},${N + p},${E + p});out center tags;`;
+  const res = await fetch('https://overpass-api.de/api/interpreter', {
+    method: 'POST', body: 'data=' + encodeURIComponent(q),
+    headers: {'Content-Type': 'application/x-www-form-urlencoded'}
+  });
+  if (!res.ok) return false;
+  const els = ((await res.json()).elements || []).map(e => ({
+    lat: e.lat ?? (e.center && e.center.lat), lon: e.lon ?? (e.center && e.center.lon), t: e.tags || {}
+  })).filter(e => e.lat != null);
+  const now = Date.now();
+  todo.forEach(s => {
+    // 1) identifiant officiel noté dans OpenStreetMap, 2) sinon la station la plus proche à moins de 150 m
+    let m = els.find(e => String(e.t['ref:FR:prix-carburants'] || '') === String(s.id));
+    if (!m) { let bd = 0.15; els.forEach(e => { const d = distKm(s, e); if (d < bd) { bd = d; m = e } }) }
+    const n = m ? (m.t.brand || m.t.name || m.t.operator || '') : '';
+    names[s.id] = {n: String(n).trim().slice(0, 60), t: now};
+  });
+  try { localStorage.setItem(NAMES_KEY, JSON.stringify(names)) } catch (e) {}
+  return true;
+}
+
 async function run(search){
   lastSearch = search;
   const fname = FUELS.find(x => x.k === fuel).n;
@@ -216,17 +263,56 @@ async function run(search){
     stations.forEach(s => { s.dist = origin && !isNaN(s.lat) ? distKm(origin, s) : null });
     if (!origin && sort === 'dist') sort = 'price';
     render();
+    const mine = stations;
+    fetchNames(mine).then(changed => { if (changed && stations === mine) render() }).catch(() => {});
   } catch (e) {
     stations = []; render(true);
     setStatus('Impossible de récupérer les prix pour le moment. Vérifiez votre connexion et réessayez.', true);
   }
 }
 
+// Carte (Leaflet + OpenStreetMap). Si la bibliothèque ne charge pas, l'app marche sans carte.
+let map = null, layer = null;
+function drawMap(list, min){
+  const wrap = $('mapwrap');
+  const pts = list.filter(s => !isNaN(s.lat));
+  if (typeof L === 'undefined' || !pts.length) { wrap.hidden = true; return }
+  wrap.hidden = false;
+  if (!map) {
+    map = L.map('map', {scrollWheelZoom: false});
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19, attribution: '&copy; contributeurs <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+    }).addTo(map);
+    layer = L.layerGroup().addTo(map);
+  }
+  layer.clearLayers();
+  map.invalidateSize();
+  const bounds = [];
+  if (origin) {
+    L.circleMarker([origin.lat, origin.lon], {radius: 7, color: '#fff', weight: 2, fillColor: '#2563eb', fillOpacity: 1}).addTo(layer);
+    bounds.push([origin.lat, origin.lon]);
+  }
+  // les plus chères d'abord pour que les moins chères passent au-dessus
+  [...pts].sort((a, b) => b.prix - a.prix).forEach(s => {
+    const best = s.prix === min;
+    const icon = L.divIcon({className: 'pinbox', html: `<span class="pin${best ? ' b' : ''}">${s.prix.toFixed(3).replace('.', ',')}</span>`, iconSize: [0, 0]});
+    const dest = encodeURIComponent(`${s.lat},${s.lon}`);
+    const m = L.marker([s.lat, s.lon], {icon, zIndexOffset: best ? 1000 : 0, title: nameOf(s) || title(s.adresse)});
+    m.bindPopup(`<b>${esc(nameOf(s) || title(s.adresse))}</b><br>${nameOf(s) ? esc(title(s.adresse)) + '<br>' : ''}${esc(s.cp)} ${esc(title(s.ville))}<br>
+      <span style="font-size:18px;font-weight:700">${fmt(s.prix)}</span><br>
+      <a href="https://www.google.com/maps/dir/?api=1&destination=${dest}" target="_blank" rel="noopener">Google Maps</a> ·
+      <a href="https://waze.com/ul?ll=${dest}&navigate=yes" target="_blank" rel="noopener">Waze</a>`);
+    m.addTo(layer);
+    bounds.push([s.lat, s.lon]);
+  });
+  map.fitBounds(bounds, {padding: [36, 36], maxZoom: 15});
+}
+
 function render(failed){
   const list = $('list'), hero = $('hero'), fname = FUELS.find(x => x.k === fuel).n;
-  if (failed) { list.innerHTML = ''; hero.innerHTML = ''; $('toolbar').hidden = true; return }
+  if (failed) { list.innerHTML = ''; hero.innerHTML = ''; $('toolbar').hidden = true; $('mapwrap').hidden = true; return }
   if (!stations.length) {
-    hero.innerHTML = ''; $('toolbar').hidden = true;
+    hero.innerHTML = ''; $('toolbar').hidden = true; $('mapwrap').hidden = true;
     list.innerHTML = `<li class="empty">Aucune station ne vend du ${esc(fname)} ici. Essayez un rayon plus grand, une ville voisine ou un autre carburant.</li>`;
     setStatus('Aucun résultat.');
     return;
@@ -240,8 +326,8 @@ function render(failed){
 
   hero.innerHTML = `<section class="hero">
     <div class="totem"><small>${esc(fname)} · le moins cher</small><b>${fmt(min)}</b></div>
-    <div><h2>${esc(title(best.adresse))}</h2>
-      <p>${esc(best.cp)} ${esc(title(best.ville))}${best.dist != null ? ' · ' + best.dist.toFixed(1).replace('.', ',') + ' km' : ''}</p>
+    <div><h2>${esc(nameOf(best) || title(best.adresse))}</h2>
+      <p>${nameOf(best) ? esc(title(best.adresse)) + ', ' : ''}${esc(best.cp)} ${esc(title(best.ville))}${best.dist != null ? ' · ' + best.dist.toFixed(1).replace('.', ',') + ' km' : ''}</p>
       <span class="save">${saveMax >= 0.01 ? `Jusqu’à ${fmtE(saveMax)} d’économie sur un plein de ${tank} L` : 'Tous les prix sont identiques ici'}</span>
       ${saveAvg >= 0.01 ? `<p style="margin:8px 0 0;font-size:14px">Soit ${fmtE(saveAvg)} de moins que le prix moyen du secteur (${fmt(avg)}).</p>` : ''}
     </div></section>`;
@@ -252,7 +338,7 @@ function render(failed){
     const diff = (s.prix - min) * tank;
     const dest = `${s.lat},${s.lon}`;
     return `<li class="st">
-      <div><div class="addr">${esc(title(s.adresse))}</div>
+      <div>${nameOf(s) ? `<div class="brand">${esc(nameOf(s))}</div>` : ''}<div class="addr">${esc(title(s.adresse))}</div>
         <div class="meta">${esc(s.cp)} ${esc(title(s.ville))}${s.dist != null ? ' · ' + s.dist.toFixed(1).replace('.', ',') + ' km' : ''}
         · <span class="${a.old ? 'old' : ''}">prix ${esc(a.txt)}</span></div></div>
       <div class="price ${s.prix === min ? 'best' : ''}">${fmt(s.prix)}<small>${diff < 0.01 ? 'meilleur prix' : '+' + fmtE(diff) + ' le plein'}</small></div>
@@ -262,6 +348,7 @@ function render(failed){
     </li>`;
   }).join('');
 
+  try { drawMap(stations, min) } catch (e) { $('mapwrap').hidden = true }
   $('toolbar').hidden = false;
   $('count').textContent = `${stations.length} station${stations.length > 1 ? 's' : ''}`;
   document.querySelectorAll('.seg button').forEach(b => {
@@ -304,8 +391,11 @@ document.querySelector('.seg').addEventListener('click', e => {
   sort = b.dataset.sort; render();
 });
 
+// Lien depuis une page ville : ?q=60000 Beauvais lance directement la recherche
+const fromUrl = new URLSearchParams(location.search).get('q');
 const last = store.get('pm-last', '');
-if (last) $('q').value = last;
+if (fromUrl) { $('q').value = fromUrl.slice(0, 80); run({type:'text', q: fromUrl.slice(0, 80)}) }
+else if (last) $('q').value = last;
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
