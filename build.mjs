@@ -120,58 +120,54 @@ function osmTiles() {
   return t;
 }
 
-async function overpassTile([s, w, n, e]) {
-  const q = `[out:json][timeout:120];nwr["amenity"="fuel"](${s},${w},${n},${e});out center tags;`;
-  for (let round = 0; round < 2; round++) {
-    for (const url of OVERPASS) {
-      try {
-        const res = await fetch(url, {
-          method: 'POST', body: 'data=' + encodeURIComponent(q), signal: AbortSignal.timeout(150000),
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'Essenzyo/1.0 (site de prix des carburants)' },
-        });
-        if (res.ok) return (await res.json()).elements || [];
-        console.warn(`  ${url} : HTTP ${res.status}`);
-      } catch (err) { console.warn(`  ${url} : ${err.message}`); }
-      await new Promise(r => setTimeout(r, 3000));
-    }
-    await new Promise(r => setTimeout(r, 15000));
+async function overpassTile([s, w, n, e], deadline) {
+  const q = `[out:json][timeout:60];nwr["amenity"="fuel"](${s},${w},${n},${e});out center tags;`;
+  for (const url of OVERPASS) {
+    const left = deadline - Date.now();
+    if (left < 5000) break;
+    try {
+      const res = await fetch(url, {
+        method: 'POST', body: 'data=' + encodeURIComponent(q), signal: AbortSignal.timeout(Math.min(75000, left)),
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'Essenzyo/1.0 (site de prix des carburants)' },
+      });
+      if (res.ok) return (await res.json()).elements || [];
+      console.warn(`  ${url} : HTTP ${res.status}`);
+    } catch (err) { console.warn(`  ${url} : ${err.message}`); }
+    await new Promise(r => setTimeout(r, 2000));
   }
-  throw new Error('carré indisponible');
+  return null;
 }
 
+// Le cache garde chaque zone séparément : à chaque passage, le robot ne retélécharge que les zones
+// absentes ou vieilles de plus de 7 jours, et s'arrête au bout de 6 minutes pour ne jamais bloquer le site.
+// Les zones restantes seront faites aux passages suivants (toutes les 3 heures).
 async function loadNames() {
   if (process.env.OSM_FILE) return (JSON.parse(await readFile(process.env.OSM_FILE, 'utf8')).elements) || [];
-  let cached = null;
-  try { cached = JSON.parse(await readFile(OSM_CACHE, 'utf8')) } catch (e) {}
-  if (cached && Date.now() - cached.t < OSM_MAX_AGE && cached.elements?.length) {
-    console.log(`Noms des stations : cache du ${new Date(cached.t).toISOString()} (${cached.elements.length} points)`);
-    return cached.elements;
-  }
-  console.log('Noms des stations : téléchargement depuis OpenStreetMap…');
-  const seen = new Map();
-  let failed = 0;
-  for (const tile of osmTiles()) {
-    try {
-      for (const e of await overpassTile(tile)) {
-        const t = e.tags || {};
-        seen.set(e.type + e.id, {
-          lat: e.lat ?? e.center?.lat, lon: e.lon ?? e.center?.lon,
-          tags: { brand: t.brand, name: t.name, operator: t.operator, 'ref:FR:prix-carburants': t['ref:FR:prix-carburants'] },
-        });
-      }
-    } catch (e) { failed++; }
+  let cache = { tiles: {} };
+  try { const c = JSON.parse(await readFile(OSM_CACHE, 'utf8')); if (c.tiles) cache = c; } catch (e) {}
+  const deadline = Date.now() + Number(process.env.OSM_BUDGET_MS || 6 * 60000);
+  const tiles = osmTiles().map(t => ({ t, k: t.join(',') }))
+    .sort((a, b) => (cache.tiles[a.k]?.t || 0) - (cache.tiles[b.k]?.t || 0)); // les plus anciennes d'abord
+  let fetched = 0, failed = 0, skipped = 0;
+  for (const { t, k } of tiles) {
+    if (cache.tiles[k] && Date.now() - cache.tiles[k].t < OSM_MAX_AGE) continue;
+    if (Date.now() > deadline - 5000) { skipped++; continue; }
+    const els = await overpassTile(t, deadline);
+    if (!els) { failed++; continue; }
+    cache.tiles[k] = { t: Date.now(), elements: els.map(e => {
+      const g = e.tags || {};
+      return { lat: e.lat ?? e.center?.lat, lon: e.lon ?? e.center?.lon,
+        tags: { brand: g.brand, name: g.name, operator: g.operator, 'ref:FR:prix-carburants': g['ref:FR:prix-carburants'] } };
+    }) };
+    fetched++;
     await new Promise(r => setTimeout(r, 1000));
   }
-  const elements = [...seen.values()];
-  console.log(`${elements.length} stations trouvées sur OpenStreetMap (${failed} zone(s) en échec)`);
-  if (elements.length > 1000 && failed <= 3) {
-    await mkdir('osm-cache', { recursive: true });
-    await writeFile(OSM_CACHE, JSON.stringify({ t: Date.now(), elements }));
-  } else if (cached?.elements?.length > elements.length) {
-    console.warn('Téléchargement incomplet : on garde les noms de la dernière fois.');
-    return cached.elements;
-  }
-  return elements;
+  await mkdir('osm-cache', { recursive: true });
+  await writeFile(OSM_CACHE, JSON.stringify(cache));
+  const all = Object.values(cache.tiles).flatMap(x => x.elements);
+  console.log(`OpenStreetMap : ${fetched} zone(s) téléchargée(s), ${failed} en échec, ${skipped} remise(s) à plus tard ; ${Object.keys(cache.tiles).length}/${tiles.length} zones en mémoire, ${all.length} stations.`);
+  // une station à cheval sur deux zones peut apparaître deux fois : sans gravité pour la correspondance
+  return all;
 }
 
 function attachNames(stations, elements) {
