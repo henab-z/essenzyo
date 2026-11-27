@@ -135,19 +135,25 @@ function attachNames(stations, elements) {
     if (!grid.has(k)) grid.set(k, []);
     grid.get(k).push(e);
   }
-  let found = 0;
+  // 1) identifiant officiel ; 2) paires les plus proches d'abord (≤ 400 m), chaque point OSM servant une fois
+  const got = new Map(), used = new Set(), pairs = [];
+  for (const s of stations) { const e = byRef.get(String(s.id)); if (e) { got.set(s, e); used.add(e); } }
   for (const s of stations) {
-    let m = byRef.get(String(s.id));
-    if (!m && !isNaN(s.lat)) {
-      let best = 0.15;
-      const la = Math.floor(s.lat * 100), lo = Math.floor(s.lon * 100);
-      for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
-        for (const e of grid.get(`${la + i}:${lo + j}`) || []) {
-          const d = distKm(s, e);
-          if (d < best) { best = d; m = e; }
-        }
+    if (got.has(s) || isNaN(s.lat)) continue;
+    const la = Math.floor(s.lat * 100), lo = Math.floor(s.lon * 100);
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+      for (const e of grid.get(`${la + i}:${lo + j}`) || []) {
+        if (used.has(e)) continue;
+        const d = distKm(s, e);
+        if (d <= 0.4) pairs.push({ s, e, d });
       }
     }
+  }
+  pairs.sort((a, b) => a.d - b.d);
+  for (const { s, e } of pairs) { if (!got.has(s) && !used.has(e)) { got.set(s, e); used.add(e); } }
+  let found = 0;
+  for (const s of stations) {
+    const m = got.get(s);
     s.nom = m ? String(m.t.brand || m.t.name || m.t.operator || '').trim().slice(0, 60) : '';
     if (s.nom) found++;
   }

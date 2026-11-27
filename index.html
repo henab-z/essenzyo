@@ -193,32 +193,55 @@ async function query(where){
   }).filter(s => s.prix > 0);
 }
 
-// Noms des stations (Total, Leclerc…) : récupérés sur OpenStreetMap, gardés 30 jours sur l'appareil
-const NAMES_KEY = 'ez-names', MONTH = 30 * 864e5;
+// Noms des stations (Total, Leclerc…) : récupérés sur OpenStreetMap et gardés sur l'appareil
+// (30 jours si trouvé, 1 jour sinon pour réessayer). La clé change pour oublier les anciens essais ratés.
+const NAMES_KEY = 'ez-names2', KEEP_FOUND = 30 * 864e5, KEEP_EMPTY = 864e5;
+const MATCH_KM = 0.4; // les coordonnées officielles sont souvent décalées de quelques centaines de mètres
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
 let names = {};
-try { names = JSON.parse(localStorage.getItem(NAMES_KEY) || '{}') || {} } catch (e) { names = {} }
+try { localStorage.removeItem('ez-names'); names = JSON.parse(localStorage.getItem(NAMES_KEY) || '{}') || {} } catch (e) { names = {} }
 const nameOf = s => (names[s.id] && names[s.id].n) || '';
+const isKnown = s => { const n = names[s.id]; return n && Date.now() - n.t < (n.n ? KEEP_FOUND : KEEP_EMPTY) };
+
+async function overpass(q){
+  for (const url of OVERPASS) {
+    try {
+      const res = await fetch(url, {method: 'POST', body: 'data=' + encodeURIComponent(q), headers: {'Content-Type': 'application/x-www-form-urlencoded'}});
+      if (res.ok) return await res.json();
+    } catch (e) {}
+  }
+  return null;
+}
 
 async function fetchNames(list){
-  const todo = list.filter(s => !isNaN(s.lat) && !(names[s.id] && Date.now() - names[s.id].t < MONTH));
+  const todo = list.filter(s => !isNaN(s.lat) && !isKnown(s));
   if (!todo.length) return false;
   let S = 90, W = 180, N = -90, E = -180;
   todo.forEach(s => { S = Math.min(S, s.lat); N = Math.max(N, s.lat); W = Math.min(W, s.lon); E = Math.max(E, s.lon) });
-  const p = 0.003;
-  const q = `[out:json][timeout:20];nwr["amenity"="fuel"](${S - p},${W - p},${N + p},${E + p});out center tags;`;
-  const res = await fetch('https://overpass-api.de/api/interpreter', {
-    method: 'POST', body: 'data=' + encodeURIComponent(q),
-    headers: {'Content-Type': 'application/x-www-form-urlencoded'}
-  });
-  if (!res.ok) return false;
-  const els = ((await res.json()).elements || []).map(e => ({
+  const p = 0.006;
+  const data = await overpass(`[out:json][timeout:25];nwr["amenity"="fuel"](${S - p},${W - p},${N + p},${E + p});out center tags;`);
+  if (!data) return false;
+  const els = (data.elements || []).map(e => ({
     lat: e.lat ?? (e.center && e.center.lat), lon: e.lon ?? (e.center && e.center.lon), t: e.tags || {}
   })).filter(e => e.lat != null);
-  const now = Date.now();
+  const now = Date.now(), got = new Map(), used = new Set();
+  // 1) l'identifiant officiel noté dans OpenStreetMap
   todo.forEach(s => {
-    // 1) identifiant officiel noté dans OpenStreetMap, 2) sinon la station la plus proche à moins de 150 m
-    let m = els.find(e => String(e.t['ref:FR:prix-carburants'] || '') === String(s.id));
-    if (!m) { let bd = 0.15; els.forEach(e => { const d = distKm(s, e); if (d < bd) { bd = d; m = e } }) }
+    const e = els.find(e => String(e.t['ref:FR:prix-carburants'] || '').split(';').map(x => x.trim()).includes(String(s.id)));
+    if (e) { got.set(s.id, e); used.add(e) }
+  });
+  // 2) sinon les paires station/point OSM les plus proches d'abord, chaque point OSM servant une seule fois
+  const pairs = [];
+  todo.filter(s => !got.has(s.id)).forEach(s => els.forEach(e => {
+    if (used.has(e)) return;
+    const d = distKm(s, e); if (d <= MATCH_KM) pairs.push({s, e, d});
+  }));
+  pairs.sort((a, b) => a.d - b.d).forEach(({s, e}) => {
+    if (got.has(s.id) || used.has(e)) return;
+    got.set(s.id, e); used.add(e);
+  });
+  todo.forEach(s => {
+    const m = got.get(s.id);
     const n = m ? (m.t.brand || m.t.name || m.t.operator || '') : '';
     names[s.id] = {n: String(n).trim().slice(0, 60), t: now};
   });
