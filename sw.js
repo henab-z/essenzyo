@@ -1,5 +1,5 @@
 // Garde l'app elle-même en cache pour qu'elle s'ouvre vite ; les prix viennent toujours d'internet.
-const CACHE = 'essenzyo-v1';
+const CACHE = 'essenzyo-v2';
 const FILES = ['./', './index.html', './manifest.json', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', e => {
