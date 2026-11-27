@@ -107,19 +107,71 @@ async function loadPrices() {
   return getJSON(url);
 }
 
-async function loadNames() {
-  try {
-    if (process.env.OSM_FILE) return (JSON.parse(await readFile(process.env.OSM_FILE, 'utf8')).elements) || [];
-    const q = '[out:json][timeout:200];area["ISO3166-1"="FR"]["admin_level"="2"]->.fr;nwr["amenity"="fuel"](area.fr);out center tags;';
-    const data = await getJSON('https://overpass-api.de/api/interpreter', {
-      method: 'POST', body: 'data=' + encodeURIComponent(q),
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'Essenzyo site builder' },
-    }, 2);
-    return data.elements || [];
-  } catch (e) {
-    console.warn('Noms des stations indisponibles (OpenStreetMap) : ' + e.message);
-    return [];
+// Noms des stations : OpenStreetMap, interrogé par petits carrés (une seule grosse demande pour
+// toute la France est refusée ou trop lente), puis gardé 7 jours dans osm-cache/ (cache GitHub Actions).
+const OSM_CACHE = 'osm-cache/fuel.json';
+const OSM_MAX_AGE = 7 * 864e5;
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+
+function osmTiles() {
+  const t = [];
+  for (let s = 41; s < 51.5; s += 1.5) for (let w = -5.5; w < 10; w += 1.5) t.push([s, w, s + 1.5, w + 1.5]);
+  t.push([15.8, -61.9, 16.6, -61], [14.3, -61.3, 14.95, -60.75], [2, -54.7, 5.9, -51.5], [-21.5, 55.1, -20.8, 55.9], [-13.1, 44.9, -12.6, 45.4]);
+  return t;
+}
+
+async function overpassTile([s, w, n, e]) {
+  const q = `[out:json][timeout:120];nwr["amenity"="fuel"](${s},${w},${n},${e});out center tags;`;
+  for (let round = 0; round < 2; round++) {
+    for (const url of OVERPASS) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST', body: 'data=' + encodeURIComponent(q), signal: AbortSignal.timeout(150000),
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': 'Essenzyo/1.0 (site de prix des carburants)' },
+        });
+        if (res.ok) return (await res.json()).elements || [];
+        console.warn(`  ${url} : HTTP ${res.status}`);
+      } catch (err) { console.warn(`  ${url} : ${err.message}`); }
+      await new Promise(r => setTimeout(r, 3000));
+    }
+    await new Promise(r => setTimeout(r, 15000));
   }
+  throw new Error('carré indisponible');
+}
+
+async function loadNames() {
+  if (process.env.OSM_FILE) return (JSON.parse(await readFile(process.env.OSM_FILE, 'utf8')).elements) || [];
+  let cached = null;
+  try { cached = JSON.parse(await readFile(OSM_CACHE, 'utf8')) } catch (e) {}
+  if (cached && Date.now() - cached.t < OSM_MAX_AGE && cached.elements?.length) {
+    console.log(`Noms des stations : cache du ${new Date(cached.t).toISOString()} (${cached.elements.length} points)`);
+    return cached.elements;
+  }
+  console.log('Noms des stations : téléchargement depuis OpenStreetMap…');
+  const seen = new Map();
+  let failed = 0;
+  for (const tile of osmTiles()) {
+    try {
+      for (const e of await overpassTile(tile)) {
+        const t = e.tags || {};
+        seen.set(e.type + e.id, {
+          lat: e.lat ?? e.center?.lat, lon: e.lon ?? e.center?.lon,
+          tags: { brand: t.brand, name: t.name, operator: t.operator, 'ref:FR:prix-carburants': t['ref:FR:prix-carburants'] },
+        });
+      }
+    } catch (e) { failed++; }
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  const elements = [...seen.values()];
+  console.log(`${elements.length} stations trouvées sur OpenStreetMap (${failed} zone(s) en échec)`);
+  if (elements.length > 1000 && failed <= 3) {
+    await mkdir('osm-cache', { recursive: true });
+    await writeFile(OSM_CACHE, JSON.stringify({ t: Date.now(), elements }));
+  } else if (cached?.elements?.length > elements.length) {
+    console.warn('Téléchargement incomplet : on garde les noms de la dernière fois.');
+    return cached.elements;
+  }
+  return elements;
 }
 
 function attachNames(stations, elements) {
