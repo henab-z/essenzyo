@@ -24,6 +24,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - uses: actions/cache@v4
+        with:
+          path: osm-cache
+          key: osm-${{ github.run_id }}
+          restore-keys: osm-
       - run: node build.mjs
       - uses: actions/upload-pages-artifact@v3
         with:
